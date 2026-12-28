@@ -185,18 +185,25 @@ const fail=(ui,code)=>Object.assign(Error(ui),{ui,code});
 async function gemini(msgs,{onText,signal,max=2048}={}){
  const body=JSON.stringify({contents:msgs.map(m=>({role:m.role=='user'?'user':'model',parts:[{text:m.content}]})),generationConfig:{maxOutputTokens:max}});
  let last;
- for(const m of MODELS){
-  let r;try{r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:streamGenerateContent?alt=sse`,{method:'POST',signal,headers:{'Content-Type':'application/json','x-goog-api-key':load('key')},body})}catch(e){if(e.name=='AbortError')throw e;throw fail('インターネットにつながりません。通信を確かめて、もう一度送ってください。')}
+ const first=load('model');for(const m of MODELS.includes(first)?[first,...MODELS.filter(x=>x!=first)]:MODELS){
+  // 返事が来ないまま待ち続けないよう、12秒動きがなければ次のモデルに切り替える
+  const ac=new AbortController();let late=false,tm;const beat=()=>{clearTimeout(tm);tm=setTimeout(()=>{late=true;ac.abort()},12000)},quit=()=>ac.abort();
+  if(signal?.aborted)throw new DOMException('','AbortError');signal?.addEventListener('abort',quit);beat();
+  let text='';
+  try{
+  let r;try{r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:streamGenerateContent?alt=sse`,{method:'POST',signal:ac.signal,headers:{'Content-Type':'application/json','x-goog-api-key':load('key')},body})}catch(e){if(e.name=='AbortError')throw e;throw fail('インターネットにつながりません。通信を確かめて、もう一度送ってください。')}
   if(!r.ok){const t=await r.text();
    if(/API_KEY|API key|PERMISSION_DENIED|UNAUTHENTICATED/i.test(t)||r.status==401||r.status==403)throw fail('APIキーが正しくないようです。歯車のボタンから入れ直してください。','key');
    last=r.status==429?fail('Geminiの無料で使える回数に達したようです。時間をおいて、もう一度送ってください。','rate'):fail('Geminiが返事をできませんでした（'+r.status+'）。少し待って、もう一度送ってください。');continue}
-  let text='',buf='';const rd=r.body.getReader(),dec=new TextDecoder();
-  for(;;){const{done,value}=await rd.read();buf+=dec.decode(value||new Uint8Array,{stream:!done});if(done)buf+='\n';
+  let buf='';const rd=r.body.getReader(),dec=new TextDecoder();
+  for(;;){const{done,value}=await rd.read();beat();buf+=dec.decode(value||new Uint8Array,{stream:!done});if(done)buf+='\n';
    const ls=buf.split('\n');buf=ls.pop();
    for(const l of ls)if(l.startsWith('data:')){try{const d=JSON.parse(l.slice(5));for(const p of d.candidates?.[0]?.content?.parts||[])if(p.text&&!p.thought)text+=p.text}catch{}if(text)onText?.({text})}
    if(done)break}
   if(!text)throw fail('この質問には、返事ができませんでした。言い方を変えてみてください。');
-  return{text}}
+  save('model',m);return{text}
+  }catch(e){if(!late)throw e;if(text)return{text};last=fail('Geminiの返事に時間がかかっています。少し待って、もう一度試してください。')}
+  finally{clearTimeout(tm);signal?.removeEventListener('abort',quit)}}
  throw last}
 async function ask(q){q=q.trim();if(!q)return;stop();const my=turn;busy=streaming=true;lastQ=q;$('q').value='';pics=null;showPics();$('you').hidden=false;$('you').textContent='「'+q+'」';$('say').textContent='…';st('thinking');
  bq=browserSay(['はい！','わかりました！','一緒に考えます！','うん、なるほど。'][Math.floor(Math.random()*4)],my);
