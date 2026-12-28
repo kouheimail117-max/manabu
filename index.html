@@ -110,6 +110,7 @@ form{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
 <label>話す相手<select id="mode"><option value="t">先生</option></select></label>
 <label>声<select id="voice"><option value="fresh">さわやかな青年</option><option value="boy">元気な少年</option><option value="glassy">落ち着いた男性</option></select></label>
 <label>速さ<select id="rate"><option value="0.85">ゆっくり</option><option value="1">ふつう</option><option value="1.15" selected>きびきび</option></select></label></div>
+<label id="jvl" style="display:block;margin-top:12px;font-size:14px;font-weight:800" hidden>端末の声<select id="jv" style="width:100%;display:block"></select></label>
 <label class="ck"><input type="checkbox" id="auto" checked>答え終わったら、続けて聞き取る</label>
 <p id="diag" style="font-size:14px;margin:14px 0 0">声の状態：まだ再生していません</p>
 <h2>会話の記録</h2>
@@ -171,26 +172,33 @@ const UA=navigator.userAgent,APP=/; wv\)/.test(UA)||/iPhone|iPad/.test(UA)&&!/Sa
 let kbd=APP;
 function log(){$('log').replaceChildren(...(hist.length?hist.map(m=>{const p=document.createElement('p'),b=document.createElement('b');b.textContent=m.role=='user'?'あなた':'まなぶ';p.append(b,m.content);if(m.pics){const d=document.createElement('span');d.className='th';d.append(...m.pics.map(x=>Object.assign(new Image,{src:x.url,alt:x.t})));p.append(d)}return p}):[Object.assign(document.createElement('p'),{textContent:'まだ会話はありません。'})]))}
 const names2=()=>({voice:({fresh:'glassy',boy:'airy'})[$('voice').value]||$('voice').value,rate:+$('rate').value,language:'ja'});
-let chain=Promise.resolve(),bq=Promise.resolve(),ttsBad=false,quiet=false,utter=null,streaming=false,mute=false,looking=false;
+let chain=Promise.resolve(),bq=Promise.resolve(),ttsBad=false,quiet=false,utter=null,streaming=false,mute=false,looking=false,spare=-1;
 const SOUND_HELP='声が出ないときは、スマホの音量とマナーモードを確かめてスピーカーのボタンを押してください。';
 const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const live=my=>my==turn&&!quiet;
 // 声が出せないときも、読む長さだけ口を動かす
 async function mime(t,my){if(!live(my))return;st('speaking');await wait(Math.min(9000,t.length*140));if(my==turn)st(streaming?'thinking':'')}
+// 端末の声は最初に1つだけ決め、最後まで同じ声で話す（通信で声が替わらないよう、端末内の声を優先する）
+let myVoice=null;
+const jaVoices=()=>(self.speechSynthesis?.getVoices()||[]).filter(v=>/^ja/i.test(v.lang));
+function pickVoice(){const l=jaVoices();if(!l.length)return;const want=myVoice?.voiceURI||load('jvoice');myVoice=l.find(v=>v.voiceURI==want)||l.find(v=>v.localService&&v.default)||l.find(v=>v.localService)||l[0]}
+const voicesReady=new Promise(r=>{if(!self.speechSynthesis||jaVoices().length)return r();speechSynthesis.addEventListener?.('voiceschanged',()=>jaVoices().length&&r());setTimeout(r,1500)});
 function utterNow(text,my){return new Promise(res=>{
  const u=utter=new SpeechSynthesisUtterance(text);u.lang='ja-JP';u.rate=+$('rate').value;u.pitch=PITCH[$('voice').value]||1.1;
- const v=speechSynthesis.getVoices().find(v=>/^ja/i.test(v.lang));if(v)u.voice=v;
+ pickVoice();if(myVoice){u.voice=myVoice;u.lang=myVoice.lang}
  let begun=false;const end=ok=>{clearTimeout(a);clearTimeout(z);res(ok)};
  const a=setTimeout(()=>{if(!begun){speechSynthesis.cancel();end(false)}},5000),z=setTimeout(()=>end(begun),5000+text.length*450);
  u.onstart=()=>{begun=true;clearTimeout(a);diag('再生できています');if(my==turn)st('speaking')};u.onend=()=>end(true);u.onerror=()=>end(begun);
  speechSynthesis.resume();speechSynthesis.speak(u)})}
-async function browserSay(text,my){if(!live(my))return;const ok=!mute&&self.speechSynthesis&&await utterNow(text,my);if(my!=turn)return;if(!ok){mute=true;diag('Chromeの声を鳴らせませんでした');hint('声が出ないときは、端末の音量と、Androidの設定の「テキスト読み上げ」に日本語が入っているかを確かめてください。');return mime(text,my)}st(streaming?'thinking':'')}
+async function browserSay(text,my){if(!live(my))return;await voicesReady;if(!live(my))return;const ok=!mute&&self.speechSynthesis&&await utterNow(text,my);if(my!=turn)return;if(!ok){mute=true;diag('Chromeの声を鳴らせませんでした');hint('声が出ないときは、端末の音量と、Androidの設定の「テキスト読み上げ」に日本語が入っているかを確かめてください。');return mime(text,my)}st(streaming?'thinking':'')}
 const PHONE=/iPhone|iPad|Android|Mobile/i.test(navigator.userAgent),GREET='こんにちは、まなぶです！困っていることがあれば、話してください。ぼくも一緒に考えます！';
 const diag=t=>{$('diag').textContent='声の状態：'+t},PITCH={fresh:1.12,boy:1.45,glassy:.9};
 const pieces=t=>(t.match(/[^。！？!?\n]+[。！？!?\n]*/g)||[]).flatMap(x=>{const o=[];let b='';for(const y of x.trim().match(/[^、]+、?/g)||[]){if(b&&(b+y).length>28){o.push(b);b=''}b+=y}if(b)o.push(b);return o}).filter(x=>/[^\s。、！？!?「」]/.test(x));
-function say1(text,my){for(const t of pieces(text))bq=bq.then(()=>browserSay(t,my));return bq}
+// 話している間に届いた文はまとめて読み、声の切れ目を減らす
+let pend=[];
+function say1(text,my){pend.push(...pieces(text));return bq=bq.then(async()=>{while(pend.length&&live(my)){let t=pend.shift();while(pend.length&&(t+pend[0]).length<=90)t+=pend.shift();await browserSay(t,my)}})}
 function speak(text,my){const p=say1(text,my).catch(()=>{});chain=Promise.all([chain,p]);return chain}
-function stop(){turn++;ctl?.abort();ctl=null;busy=streaming=quiet=mute=looking=false;tts?.stop()?.catch?.(()=>{});if(self.speechSynthesis?.speaking||self.speechSynthesis?.pending)speechSynthesis.cancel();chain=bq=Promise.resolve();st('')}
+function stop(){turn++;ctl?.abort();ctl=null;busy=streaming=quiet=mute=looking=false;pend=[];tts?.stop()?.catch?.(()=>{});if(self.speechSynthesis?.speaking||self.speechSynthesis?.pending)speechSynthesis.cancel();chain=bq=Promise.resolve();st('')}
 async function replay(){const t=$('say').textContent.trim()||GREET;if(t=='…'||on)return;stop();const my=turn;busy=true;await speak(t,my);if(my==turn){busy=false;st('')}}
 $('again').onclick=()=>{if(!busy)replay()};
 const MODELS=['gemini-3.1-flash-lite','gemini-3.5-flash','gemini-2.5-flash-lite','gemini-flash-lite-latest'];
@@ -333,6 +341,10 @@ $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('p').value
 for(const i of['mode','voice','rate']){const k=i=='voice'?'voice2':i,v=load(k);if(v&&[...$(i).options].some(o=>o.value==v))$(i).value=v;$(i).onchange=()=>save(k,$(i).value)}
 $('voice').addEventListener('change',()=>{if(busy||on)return;stop();const my=turn;speak('この声で話します。',my).then(()=>{if(my==turn)st('')})});
 $('auto').checked=load('auto')!='0';$('auto').onchange=()=>save('auto',$('auto').checked?'1':'0');
+// 端末に日本語の声が2つ以上あれば選べるようにする
+function listVoices(){const l=jaVoices();pickVoice();$('jvl').hidden=l.length<2;$('jv').replaceChildren(...l.map((v,i)=>{const o=new Option('声'+(i+1)+(v.localService?'（端末内）':'（ネット経由）'),v.voiceURI);o.selected=v==myVoice;return o}))}
+if(self.speechSynthesis){listVoices();speechSynthesis.addEventListener?.('voiceschanged',listVoices)}
+$('jv').onchange=()=>{myVoice=jaVoices()[$('jv').selectedIndex]||myVoice;save('jvoice',myVoice?.voiceURI||'');if(busy||on)return;stop();const my=turn;speak('この声で話します。',my).then(()=>{if(my==turn)st('')})};
 const use=n=>Promise.resolve(self.claude?.use?.(n)).catch(()=>null);
 const ready={};
 use('dictation').then(d=>{if(!d)return;dict=d;
